@@ -1,10 +1,12 @@
 import AppKit
+import Carbon
 import CoreServices
 import SwiftUI
 
 struct NutolaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @ObservedObject private var app = AppState.shared
+    @ObservedObject private var dictation = DictationController.shared
     // Captured once at launch (not re-read live) so .defaultLaunchBehavior below
     // is a stable, one-time decision — see Window("onboarding") for why.
     private let showOnboardingAtLaunch = !AppSettings.didCompleteOnboarding
@@ -19,6 +21,8 @@ struct NutolaApp: App {
             MenuBarLabel(
                 detecting: app.detectedAppName != nil,
                 isRecording: app.isRecording,
+                isDictating: dictation.isRecording,
+                isTranscribingDictation: dictation.isTranscribing,
                 recordingElapsed: app.session?.menuBarElapsed ?? 0,
                 nextEvent: menuBarNextEvent)
         }
@@ -149,11 +153,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var detectionPrompt: DetectionPromptController?
     private var recordingCard: RecordingCardController?
     private var recordingShortcutMonitor: Any?
+    private var dictationHotKey: EventHotKeyRef?
+    private var dictationHotKeyHandler: EventHandlerRef?
+    private var dictationShortcutObserver: NSObjectProtocol?
+    private var registeredDictationShortcut: DictationShortcut?
+    private var dictationHotKeyGesture = DictationShortcutGesture()
     func applicationDidFinishLaunching(_ notification: Notification) {
         registerApplicationIconWithLaunchServices()
         Task { @MainActor in AppState.shared.bootstrap() }
         observeWindowsForMenuBar()
         installRecordingShortcutMonitor()
+        installDictationShortcutMonitor()
         // The floating "Record this meeting?" card on detection, and the live
         // recording card (transcript + Ask Claude live) while recording.
         MainActor.assumeIsolated {
@@ -177,6 +187,130 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     Task { await app.startRecording() }
                 }
             }
+        }
+    }
+
+    /// Register one specific system hotkey. NSEvent's global keyboard monitor
+    /// silently depends on macOS input-monitoring access and cannot consume the
+    /// key, so it may do nothing in another app or type a character into chat.
+    private func installDictationShortcutMonitor() {
+        let eventTypes = [
+            EventTypeSpec(
+                eventClass: OSType(kEventClassKeyboard),
+                eventKind: UInt32(kEventHotKeyPressed)),
+            EventTypeSpec(
+                eventClass: OSType(kEventClassKeyboard),
+                eventKind: UInt32(kEventHotKeyReleased)),
+        ]
+        let userData = Unmanaged.passUnretained(self).toOpaque()
+        let installStatus = eventTypes.withUnsafeBufferPointer { eventTypes in
+            InstallEventHandler(
+                GetApplicationEventTarget(),
+                { _, event, userData in
+                    guard let event, let userData else { return OSStatus(eventNotHandledErr) }
+                    var hotKeyID = EventHotKeyID()
+                    let readStatus = GetEventParameter(
+                        event,
+                        EventParamName(kEventParamDirectObject),
+                        EventParamType(typeEventHotKeyID),
+                        nil,
+                        MemoryLayout<EventHotKeyID>.size,
+                        nil,
+                        &hotKeyID)
+                    guard readStatus == noErr,
+                          hotKeyID.signature == OSType(0x4E55544F),
+                          hotKeyID.id == 1
+                    else { return OSStatus(eventNotHandledErr) }
+
+                    let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
+                    MainActor.assumeIsolated {
+                        delegate.handleDictationHotKeyEvent(UInt32(GetEventKind(event)))
+                    }
+                    return noErr
+                },
+                eventTypes.count,
+                eventTypes.baseAddress,
+                userData,
+                &dictationHotKeyHandler)
+        }
+        guard installStatus == noErr else {
+            NutolaConsoleLog.recording("dictation shortcut handler failed: \(installStatus)")
+            return
+        }
+
+        dictationShortcutObserver = NotificationCenter.default.addObserver(
+            forName: .nutolaDictationShortcutDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.registerDictationHotKey(AppSettings.voiceTypingShortcut)
+            }
+        }
+        registerDictationHotKey(AppSettings.voiceTypingShortcut)
+    }
+
+    private func registerDictationHotKey(_ shortcut: DictationShortcut) {
+        guard registeredDictationShortcut != shortcut || dictationHotKey == nil else { return }
+        let hotKeyID = EventHotKeyID(signature: OSType(0x4E55544F), id: 1)
+        var newHotKey: EventHotKeyRef?
+        let registerStatus = RegisterEventHotKey(
+            shortcut.keyCode,
+            shortcut.modifiers,
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &newHotKey)
+        guard registerStatus == noErr, let newHotKey else {
+            NutolaConsoleLog.recording("dictation shortcut registration failed: \(registerStatus)")
+            NotificationCenter.default.post(
+                name: .nutolaDictationShortcutRegistrationFailed,
+                object: nil,
+                userInfo: ["previous": registeredDictationShortcut?.storageValue
+                    ?? DictationShortcut.defaultShortcut.storageValue])
+            return
+        }
+        dictationHotKeyGesture.cancel()
+        if let dictationHotKey { UnregisterEventHotKey(dictationHotKey) }
+        dictationHotKey = newHotKey
+        registeredDictationShortcut = shortcut
+        NutolaConsoleLog.recording("dictation shortcut registered: \(shortcut.displayName)")
+    }
+
+    @MainActor
+    private func handleDictationHotKeyEvent(_ eventKind: UInt32) {
+        if eventKind == UInt32(kEventHotKeyPressed) {
+            guard !dictationHotKeyGesture.isPressed else { return }
+            let mode: DictationShortcutGesture.Mode
+            switch DictationController.shared.status {
+            case .idle:
+                mode = .startToggle
+            case .recording:
+                mode = .stopToggle
+            case .starting, .transcribing:
+                mode = .ignore
+            }
+
+            if let action = dictationHotKeyGesture.press(mode: mode) {
+                performDictationHotKeyAction(action)
+            }
+            return
+        }
+
+        guard eventKind == UInt32(kEventHotKeyReleased), dictationHotKeyGesture.isPressed else { return }
+        if let action = dictationHotKeyGesture.release() {
+            performDictationHotKeyAction(action)
+        }
+    }
+
+    @MainActor
+    private func performDictationHotKeyAction(_ action: DictationShortcutGesture.Action) {
+        switch action {
+        case .start:
+            Task { await DictationController.shared.start() }
+        case .stop:
+            DictationController.shared.stop()
         }
     }
 
@@ -218,8 +352,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// no moov atom and would be unreadable on the next launch.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
+            dictationHotKeyGesture.cancel()
+            DictationController.shared.prepareForTermination()
             AppState.shared.prepareForTermination()
         }
+        if let dictationShortcutObserver {
+            NotificationCenter.default.removeObserver(dictationShortcutObserver)
+        }
+        if let dictationHotKey { UnregisterEventHotKey(dictationHotKey) }
+        if let dictationHotKeyHandler { RemoveEventHandler(dictationHotKeyHandler) }
         return .terminateNow
     }
 }
@@ -232,12 +373,24 @@ struct MenuBarLabel: View {
     /// Recording is in progress — show a live elapsed-time badge (mm:ss) next to the
     /// glyph so the user can tell at a glance that capture is running.
     var isRecording: Bool = false
+    /// Nutola is capturing a short voice dictation for the active text field.
+    var isDictating: Bool = false
+    /// On-device SpeechAnalyzer is preparing the dictated text for insertion.
+    var isTranscribingDictation: Bool = false
     var recordingElapsed: TimeInterval = 0
     var nextEvent: MenuBarUpcomingEvent?
 
     var body: some View {
         if isRecording {
             recordingLabel
+        } else if isDictating {
+            Image(systemName: "waveform.badge.mic")
+                .accessibilityLabel("Dictating")
+                .help("Dictating — press ⌃⌥D to insert the text")
+        } else if isTranscribingDictation {
+            Image(systemName: "text.bubble")
+                .accessibilityLabel("Preparing dictated text")
+                .help("Preparing dictated text")
         } else if detecting {
             Image(systemName: "waveform.badge.exclamationmark")
         } else if let nextEvent {

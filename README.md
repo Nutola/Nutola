@@ -46,6 +46,11 @@ built-in MCP server: one call, your whole history, or the meeting happening <em>
   your assistant on the call in progress. Nutola exposes the running transcript through a
   `get_live_transcript` MCP tool, so you can ask "what did I miss?" or "what should I ask next?"
   — no pasting, and it rides over full-screen Zoom.
+- **Dictate into any app.** Press **⌃⌥D** in a chat or other text field to start toggle recording,
+  then press it again to transcribe locally and insert the cleaned text at the cursor. Hold it for
+  more than 2 seconds to record only while held. Nutola applies its existing word-correction pipeline;
+  automatic text insertion uses macOS Accessibility permission.
+  Choose Automatic, English (US), or Brazilian Portuguese under Settings → General → Voice typing.
 - **Ask about one meeting or all of them.** The **Ask** screen answers in-app (Apple Intelligence)
   or opens Claude / Codex with your meeting library loaded through Nutola's MCP connector — nothing
   is copied in. Once connected, you can skip the app entirely and just ask your assistant anytime.

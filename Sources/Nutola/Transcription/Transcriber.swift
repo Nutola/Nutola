@@ -119,11 +119,31 @@ enum Transcriber {
         at url: URL,
         selected: TranscriptionModel?
     ) async throws -> TranscriptionOutput {
+        try await transcribeFile(at: url, selected: selected, localeOverride: nil)
+    }
+
+    /// Transcribes a file using an optional fixed language, falling back to the
+    /// system-preferred locale when `localeOverride` is nil.
+    static func transcribeFile(
+        at url: URL,
+        localeOverride: Locale?
+    ) async throws -> TranscriptionOutput {
+        try await transcribeFile(
+            at: url,
+            selected: AppSettings.transcriptionModel,
+            localeOverride: localeOverride)
+    }
+
+    private static func transcribeFile(
+        at url: URL,
+        selected: TranscriptionModel?,
+        localeOverride: Locale?
+    ) async throws -> TranscriptionOutput {
         let model = selected ?? AppSettings.transcriptionModel
         let decision = resolveEngine(for: model)
         switch decision {
         case .apple:
-            return try await transcribeWithApple(at: url)
+            return try await transcribeWithApple(at: url, localeOverride: localeOverride)
         case .parakeetInstalledButNoInference(let selected):
             // The weights are on disk, but Nutola has no Parakeet inference engine
             // wired yet (SoniqoModelStore manages bytes only). Fall back to Apple
@@ -133,7 +153,7 @@ enum Transcriber {
                 + " (\(selected.rawValue))")
             NutolaConsoleLog.transcribe(
                 "file \(url.lastPathComponent) via Apple (fallback from \(selected.rawValue))")
-            return try await transcribeWithApple(at: url)
+            return try await transcribeWithApple(at: url, localeOverride: localeOverride)
         case .parakeetNotInstalled(let selected):
             // No weights on disk and no inference engine wired — the user hasn't
             // downloaded the model (or the download failed). Fall back to Apple.
@@ -141,20 +161,23 @@ enum Transcriber {
                 "Parakeet model selected (\(selected.rawValue)) but not installed — falling back to Apple Speech")
             NutolaConsoleLog.transcribe(
                 "file \(url.lastPathComponent) via Apple (fallback from \(selected.rawValue), not installed)")
-            return try await transcribeWithApple(at: url)
+            return try await transcribeWithApple(at: url, localeOverride: localeOverride)
         case .nemotronNotAvailable:
             NutolaConsoleLog.nemotron(
                 "Nemotron engine not yet available — falling back to Apple Speech")
             NutolaConsoleLog.transcribe(
                 "file \(url.lastPathComponent) via Apple (fallback from nemotron)")
-            return try await transcribeWithApple(at: url)
+            return try await transcribeWithApple(at: url, localeOverride: localeOverride)
         }
     }
 
     /// The Apple SpeechAnalyzer batch path — the wired inference engine today.
-    private static func transcribeWithApple(at url: URL) async throws -> TranscriptionOutput {
+    private static func transcribeWithApple(
+        at url: URL,
+        localeOverride: Locale?
+    ) async throws -> TranscriptionOutput {
         NutolaConsoleLog.transcribe("file \(url.lastPathComponent)")
-        let transcriber = try await makeTranscriber()
+        let transcriber = try await makeTranscriber(localeOverride: localeOverride)
         guard let analyzerFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
             compatibleWith: [transcriber])
         else {
@@ -246,10 +269,20 @@ enum Transcriber {
         }
     }
 
-    private static func makeTranscriber() async throws -> SpeechTranscriber {
+    private static func makeTranscriber(localeOverride: Locale?) async throws -> SpeechTranscriber {
         guard SpeechTranscriber.isAvailable else { throw TranscriberError.modelUnavailable }
-        guard let resolved = await TranscriptionLocales.primary() else {
-            throw TranscriberError.unsupportedLocale(Locale.current.identifier)
+        let resolved: Locale
+        if let localeOverride {
+            guard let supported = await SpeechTranscriber.supportedLocale(equivalentTo: localeOverride) else {
+                throw TranscriberError.unsupportedLocale(localeOverride.identifier(.bcp47))
+            }
+            resolved = supported
+            NutolaConsoleLog.locales("voice typing locale → \(resolved.identifier(.bcp47))")
+        } else {
+            guard let primary = await TranscriptionLocales.primary() else {
+                throw TranscriberError.unsupportedLocale(Locale.current.identifier)
+            }
+            resolved = primary
         }
         // Batch mode: no .volatileResults, so every result arrives final exactly once.
         return SpeechTranscriber(

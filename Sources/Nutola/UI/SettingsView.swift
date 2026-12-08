@@ -37,6 +37,9 @@ private struct GeneralSettings: View {
     @AppStorage(SettingsKey.autoStopRecording) private var autoStopRecording = true
     @AppStorage(SettingsKey.identifySpeakers) private var identifySpeakers = true
     @AppStorage(SettingsKey.fillerRemoval) private var fillerRemoval = false
+    @AppStorage(SettingsKey.voiceTypingLanguage) private var voiceTypingLanguage = VoiceTypingLanguage.automatic.rawValue
+    @AppStorage(SettingsKey.voiceTypingInputDeviceUID) private var voiceTypingInputDeviceUID = "system"
+    @AppStorage(SettingsKey.voiceTypingShortcut) private var voiceTypingShortcut = DictationShortcut.defaultShortcut.storageValue
     @AppStorage(SettingsKey.showLiveRecordingCard) private var showLiveRecordingCard = true
     @AppStorage(SettingsKey.defaultTemplate) private var defaultTemplate = "Meeting Notes"
     @AppStorage(SettingsKey.systemAudioConfirmed) private var systemAudioConfirmed = false
@@ -49,6 +52,9 @@ private struct GeneralSettings: View {
     @State private var systemAudioStatus = SystemAudioPermission.status()
     @State private var accessibilityTrusted = AccessibilityPermission.isTrusted
     @State private var showResetConfirm = false
+    @State private var voiceTypingInputDevices: [AudioInputDevice] = []
+    @StateObject private var shortcutCapture = DictationShortcutCapture()
+    @State private var shortcutRegistrationError: String?
 
     var body: some View {
         Form {
@@ -103,6 +109,63 @@ private struct GeneralSettings: View {
                 }
             }
 
+            Section("Voice typing") {
+                Button {
+                    shortcutRegistrationError = nil
+                    shortcutCapture.begin { shortcut in
+                        AppSettings.setVoiceTypingShortcut(shortcut)
+                        voiceTypingShortcut = shortcut.storageValue
+                    }
+                } label: {
+                    HStack {
+                        Text("Global shortcut")
+                        Spacer()
+                        Text(shortcutCapture.isCapturing
+                             ? "Press keys…"
+                             : (DictationShortcut(storageValue: voiceTypingShortcut)?.displayName
+                                ?? DictationShortcut.defaultShortcut.displayName))
+                            .foregroundStyle(shortcutCapture.isCapturing ? .primary : .secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Click to record a new shortcut. Press Escape to cancel.")
+                if shortcutCapture.isCapturing {
+                    Text("Press a key combination with Control, Option, Shift, or Command. Escape cancels.")
+                        .font(.nutola(11))
+                        .foregroundStyle(.secondary)
+                }
+                if let error = shortcutCapture.errorMessage ?? shortcutRegistrationError {
+                    Text(error)
+                        .font(.nutola(11))
+                        .foregroundStyle(.orange)
+                }
+                Picker("Microphone", selection: $voiceTypingInputDeviceUID) {
+                    Text("System Default (\(MicRecorder.defaultInputDeviceName ?? "Unavailable"))")
+                        .tag("system")
+                    ForEach(voiceTypingInputDevices) { device in
+                        Text(device.displayName).tag(device.uid)
+                    }
+                }
+                Text("Choose any connected input for dictation. This setting does not change the microphone used by other apps.")
+                    .font(.nutola(11))
+                    .foregroundStyle(.secondary)
+                Picker("Dictation language", selection: $voiceTypingLanguage) {
+                    ForEach(VoiceTypingLanguage.allCases) { language in
+                        Text(language.displayName).tag(language.rawValue)
+                    }
+                }
+                Text("Automatic uses your macOS preferred language. Choose English or Portuguese to recognize that language directly.")
+                    .font(.nutola(11))
+                    .foregroundStyle(.secondary)
+                Text("Press once to start, then press again to insert the cleaned text. Or hold for more than 2 seconds to record only while held. Transcription runs on this Mac.")
+                    .font(.nutola(11))
+                    .foregroundStyle(.secondary)
+                Text("Automatic text insertion needs Accessibility permission. Without it, Nutola copies the result so you can paste it yourself.")
+                    .font(.nutola(11))
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Understanding") {
                 Toggle("Identify individual speakers", isOn: $identifySpeakers)
                 Text("Separates different voices on the call using a small on-device model (~22 MB, downloaded once).")
@@ -121,7 +184,7 @@ private struct GeneralSettings: View {
                 permissionRow(
                     ok: micStatus,
                     title: "Microphone",
-                    detail: "Records your side of the call.") {
+                    detail: "Required for meeting recording and voice typing.") {
                     Task { micStatus = await MicRecorder.requestPermission() }
                 }
                 HStack(alignment: .firstTextBaseline) {
@@ -255,18 +318,37 @@ private struct GeneralSettings: View {
             launchAtLogin = LaunchAtLogin.isOn
             systemAudioStatus = SystemAudioPermission.status()
             accessibilityTrusted = AccessibilityPermission.isTrusted
+            refreshVoiceTypingInputs()
+            Task { micStatus = await MicRecorder.permissionGrantedAsync() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             micStatus = MicRecorder.permissionGranted
             systemAudioStatus = SystemAudioPermission.status()
             accessibilityTrusted = AccessibilityPermission.isTrusted
+            refreshVoiceTypingInputs()
+            Task { micStatus = await MicRecorder.permissionGrantedAsync() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .nutolaDictationShortcutRegistrationFailed)) { notification in
+            if let previous = notification.userInfo?["previous"] as? String {
+                voiceTypingShortcut = previous
+            }
+            shortcutRegistrationError = "macOS could not register that shortcut. The previous shortcut was restored."
+        }
+        .onDisappear { shortcutCapture.cancel() }
+    }
+
+    private func refreshVoiceTypingInputs() {
+        voiceTypingInputDevices = MicRecorder.availableInputDevices()
+        if voiceTypingInputDeviceUID != "system",
+           !voiceTypingInputDevices.contains(where: { $0.uid == voiceTypingInputDeviceUID }) {
+            voiceTypingInputDeviceUID = "system"
         }
     }
 
     private var accessibilitySettingsDetail: String {
         accessibilityTrusted
-            ? "Allowed — reads Zoom's active speaker to label who said what in the transcript."
-            : "Optional — labels Zoom speakers by name. Click Grant, then enable Nutola under Accessibility."
+            ? "Allowed — Zoom speaker names and automatic dictation insertion are available."
+            : "Enables Zoom speaker names and automatic dictation insertion. Click Grant, then enable Nutola under Accessibility."
     }
 
     private var systemAudioOK: Bool? {

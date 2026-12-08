@@ -28,6 +28,9 @@ enum SettingsKey {
     static let openMainWindowAtLaunch = "openMainWindowAtLaunch" // show main window on launch (vs. menu bar only)
     static let sideNotesPanelWidth = "sideNotesPanelWidth"
     static let transcriptionModel = "transcriptionModel" // apple | parakeetStreaming | parakeetBatch | nemotron
+    static let voiceTypingLanguage = "voiceTypingLanguage" // auto | en-US | pt-BR
+    static let voiceTypingInputDeviceUID = "voiceTypingInputDeviceUID" // system or Core Audio device UID
+    static let voiceTypingShortcut = "voiceTypingShortcut" // keyCode:Carbon modifier flags
     static let developerMode = "developerMode"                 // show Debug settings tab
     static let crashDiagnostics = "crashDiagnostics"           // write a scrubbed diagnostic on crash (opt-in)
     static let recipes = "recipes"                     // saved Ask Claude prompt library (RecipeStore)
@@ -141,6 +144,9 @@ enum AppSettings {
             SettingsKey.askDeliveryMode: AskDeliveryMode.cli.rawValue,
             SettingsKey.askMaxTurns: 5,
             SettingsKey.transcriptionModel: TranscriptionModel.apple.rawValue,
+            SettingsKey.voiceTypingLanguage: VoiceTypingLanguage.automatic.rawValue,
+            SettingsKey.voiceTypingInputDeviceUID: "system",
+            SettingsKey.voiceTypingShortcut: DictationShortcut.defaultShortcut.storageValue,
             SettingsKey.actionColorHex: Theme.defaultActionColorHex,
             SettingsKey.showLiveRecordingCard: true,
             SettingsKey.openMainWindowAtLaunch: true,
@@ -229,6 +235,22 @@ enum AppSettings {
     static var transcriptionModel: TranscriptionModel {
         TranscriptionModel(rawValue: defaults.string(forKey: SettingsKey.transcriptionModel) ?? "")
             ?? .apple
+    }
+    static var voiceTypingLanguage: VoiceTypingLanguage {
+        VoiceTypingLanguage(rawValue: defaults.string(forKey: SettingsKey.voiceTypingLanguage) ?? "")
+            ?? .automatic
+    }
+    static var voiceTypingInputDeviceUID: String? {
+        let uid = defaults.string(forKey: SettingsKey.voiceTypingInputDeviceUID) ?? "system"
+        return uid == "system" ? nil : uid
+    }
+    static var voiceTypingShortcut: DictationShortcut {
+        DictationShortcut(storageValue: defaults.string(forKey: SettingsKey.voiceTypingShortcut) ?? "")
+            ?? .defaultShortcut
+    }
+    static func setVoiceTypingShortcut(_ shortcut: DictationShortcut) {
+        defaults.set(shortcut.storageValue, forKey: SettingsKey.voiceTypingShortcut)
+        NotificationCenter.default.post(name: .nutolaDictationShortcutDidChange, object: nil)
     }
     /// Estimated per-attendee hourly rate ($/hr) used by the meeting-cost badge.
     /// Defaults to 100.0; falls back to that when unset or non-positive.
