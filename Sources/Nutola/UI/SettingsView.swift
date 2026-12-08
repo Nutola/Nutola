@@ -319,14 +319,12 @@ private struct GeneralSettings: View {
             systemAudioStatus = SystemAudioPermission.status()
             accessibilityTrusted = AccessibilityPermission.isTrusted
             refreshVoiceTypingInputs()
-            Task { micStatus = await MicRecorder.permissionGrantedAsync() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             micStatus = MicRecorder.permissionGranted
             systemAudioStatus = SystemAudioPermission.status()
             accessibilityTrusted = AccessibilityPermission.isTrusted
             refreshVoiceTypingInputs()
-            Task { micStatus = await MicRecorder.permissionGrantedAsync() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .nutolaDictationShortcutRegistrationFailed)) { notification in
             if let previous = notification.userInfo?["previous"] as? String {
