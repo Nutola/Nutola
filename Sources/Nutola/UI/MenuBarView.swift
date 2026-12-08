@@ -9,10 +9,12 @@ import SwiftUI
 
 struct MenuBarView: View {
     @EnvironmentObject private var app: AppState
+    @AppStorage(SettingsKey.voiceTypingShortcut) private var voiceTypingShortcut = DictationShortcut.defaultShortcut.storageValue
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
     @Environment(\.colorScheme) private var scheme
     @Environment(\.nutolaActionColor) private var actionColor
+    @ObservedObject private var dictation = DictationController.shared
     @State private var showQuitConfirm = false
     @State private var gearHovering = false
     @State private var powerHovering = false
@@ -54,6 +56,24 @@ struct MenuBarView: View {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.nutola(11))
                     .foregroundStyle(.orange)
+            }
+            if dictation.isRecording {
+                Label("Dictating — press \(voiceTypingShortcutDescription) to insert", systemImage: "waveform.badge.mic")
+                    .font(.nutola(11, .medium))
+                    .foregroundStyle(.secondary)
+            } else if dictation.isTranscribing {
+                Label("Preparing dictated text…", systemImage: "text.bubble")
+                    .font(.nutola(11, .medium))
+                    .foregroundStyle(.secondary)
+            } else {
+                Label("Voice typing · \(voiceTypingShortcutDescription)", systemImage: "mic")
+                    .font(.nutola(11, .medium))
+                    .foregroundStyle(.secondary)
+            }
+            if let message = dictation.message {
+                Label(message, systemImage: "info.circle")
+                    .font(.nutola(11))
+                    .foregroundStyle(.secondary)
             }
             upcoming
             recent
@@ -108,6 +128,11 @@ struct MenuBarView: View {
         }
         .padding(EdgeInsets(top: 14, leading: 14, bottom: 14, trailing: 14))
         .frame(width: 320)
+    }
+
+    private var voiceTypingShortcutDescription: String {
+        DictationShortcut(storageValue: voiceTypingShortcut)?.displayName
+            ?? DictationShortcut.defaultShortcut.displayName
     }
 
     private var upcomingDays: [UpcomingMeetingsDay] {

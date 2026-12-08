@@ -18,6 +18,15 @@ enum MicRecorderError: LocalizedError {
     }
 }
 
+struct AudioInputDevice: Hashable, Identifiable, Sendable {
+    let uid: String
+    let name: String
+    let transport: String
+
+    var id: String { uid }
+    var displayName: String { "\(name) (\(transport))" }
+}
+
 final class MicRecorder: @unchecked Sendable {
     var levelHandler: (@Sendable ([Float]) -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return _levelHandler }
@@ -76,6 +85,19 @@ final class MicRecorder: @unchecked Sendable {
         return deviceName(device)
     }
 
+    static func availableInputDevices() -> [AudioInputDevice] {
+        allInputDevices().compactMap { device in
+            guard let uid = deviceUID(device), let name = deviceName(device) else { return nil }
+            let transport = deviceTransport(device).map(transportLabel) ?? "other"
+            return AudioInputDevice(uid: uid, name: name, transport: transport)
+        }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private static func inputDeviceID(for uid: String) -> AudioObjectID? {
+        allInputDevices().first { deviceUID($0) == uid }
+    }
+
     static var defaultOutputDeviceName: String? {
         guard let device = defaultOutputDeviceID else { return nil }
         return deviceName(device)
@@ -114,9 +136,27 @@ final class MicRecorder: @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain)
         var name: CFString = "" as CFString
         var size = UInt32(MemoryLayout<CFString>.stride)
-        guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &name) == noErr
-        else { return nil }
+        let status = withUnsafeMutableBytes(of: &name) { buffer -> OSStatus in
+            guard let baseAddress = buffer.baseAddress else { return kAudio_ParamError }
+            return AudioObjectGetPropertyData(device, &addr, 0, nil, &size, baseAddress)
+        }
+        guard status == noErr else { return nil }
         return name as String
+    }
+
+    private static func deviceUID(_ device: AudioObjectID) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var uid: CFString = "" as CFString
+        var size = UInt32(MemoryLayout<CFString>.stride)
+        let status = withUnsafeMutableBytes(of: &uid) { buffer -> OSStatus in
+            guard let baseAddress = buffer.baseAddress else { return kAudio_ParamError }
+            return AudioObjectGetPropertyData(device, &addr, 0, nil, &size, baseAddress)
+        }
+        guard status == noErr else { return nil }
+        return uid as String
     }
 
     private static var defaultOutputDeviceID: AudioObjectID? {
@@ -263,10 +303,13 @@ final class MicRecorder: @unchecked Sendable {
     /// When we temporarily switch HAL default input for a built-in fallback.
     private var savedDefaultInputDevice: AudioObjectID?
     private var activeInputDeviceName: String?
+    private var activeInputFormat: AVAudioFormat?
+    private var ignoredSelectedInputConfigChangeCount = 0
     /// True while the built-in mic fallback is active. Suppresses the
     /// default-input listener so Chrome/Meet resetting the default to the BT
     /// headset doesn't kill our engine.
     private var usingBuiltInFallback = false
+    private var selectedInputDeviceID: AudioObjectID?
     /// Coalesces restart bursts: when AirPods connect, the HAL fires multiple
     /// default-input-device-changed notifications in the same millisecond.
     /// Without coalescing, each enqueues a separate
@@ -276,7 +319,11 @@ final class MicRecorder: @unchecked Sendable {
     /// only the last one fires (~200ms later).
     private var pendingRestartWork: DispatchWorkItem?
 
-    func start(writingTo url: URL, sourceApp: String? = nil) throws {
+    func start(
+        writingTo url: URL,
+        sourceApp: String? = nil,
+        inputDeviceUID: String? = nil
+    ) throws {
         lock.lock()
         defer { lock.unlock() }
         guard engine == nil else { throw MicRecorderError.alreadyRecording }
@@ -284,11 +331,38 @@ final class MicRecorder: @unchecked Sendable {
         captureStats = CaptureStats()
         savedDefaultInputDevice = nil
         activeInputDeviceName = nil
+        usingBuiltInFallback = false
+        selectedInputDeviceID = inputDeviceUID.flatMap(Self.inputDeviceID(for:))
+        ignoredSelectedInputConfigChangeCount = 0
+        if inputDeviceUID != nil, selectedInputDeviceID == nil {
+            NutolaConsoleLog.recording("selected dictation microphone unavailable; using system default")
+        }
         Self.logAudioDeviceSnapshot(context: "mic start")
 
         do {
             try startEngineLocked(writingTo: url)
         } catch {
+            if let selectedInputDeviceID,
+               Self.deviceTransport(selectedInputDeviceID) == kAudioDeviceTransportTypeBluetooth,
+               let builtIn = Self.builtInInputDevice() {
+                let selectedName = Self.deviceName(selectedInputDeviceID) ?? "Bluetooth input"
+                let builtInName = Self.deviceName(builtIn) ?? "built-in"
+                NutolaConsoleLog.recording(
+                    "selected Bluetooth mic [\(selectedName)] failed; retrying with [\(builtInName)]")
+                teardownLocked()
+                self.selectedInputDeviceID = builtIn
+                usingBuiltInFallback = true
+                do {
+                    try startEngineLocked(writingTo: url)
+                    activeInputDeviceName = builtInName
+                    NutolaConsoleLog.recording("mic started on built-in fallback [\(builtInName)]")
+                    return
+                } catch let fallbackError {
+                    self.selectedInputDeviceID = selectedInputDeviceID
+                    usingBuiltInFallback = false
+                    throw fallbackError
+                }
+            }
             // Bluetooth headset mic is contended (Chrome/Meet/Zoom hold it), so
             // AVAudioEngine fails with "input unavailable". Fall back to the
             // built-in mic by switching the system default input. Zoom keeps the
@@ -322,8 +396,11 @@ final class MicRecorder: @unchecked Sendable {
 
     private func startEngineLocked(writingTo url: URL) throws {
         let engine = AVAudioEngine()
-        let inputFormat = engine.inputNode.outputFormat(forBus: 0)
-        let inputName = Self.defaultInputDeviceName ?? "unknown"
+        let inputNode = engine.inputNode
+        let inputName = bindSelectedInputDeviceLocked(on: inputNode)
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        activeInputDeviceName = inputName
+        activeInputFormat = inputFormat
         NutolaConsoleLog.recording(
             "mic engine format device=[\(inputName)] sr=\(inputFormat.sampleRate) ch=\(inputFormat.channelCount)")
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
@@ -348,13 +425,7 @@ final class MicRecorder: @unchecked Sendable {
         self.engine = engine
         do {
         try installTapLocked(on: engine)
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: nil
-        ) { [weak self] _ in
-            self?.scheduleCoalescedRestart()
-        }
+        observeConfigurationChanges(of: engine)
         // Also listen for default input device changes at the Core Audio level.
         // AVAudioEngine's .configurationChange doesn't fire when the system's default
         // input device changes (e.g. AirPods connecting), leaving the engine silently
@@ -372,6 +443,11 @@ final class MicRecorder: @unchecked Sendable {
             let suppressed = self?.lock.withLock { self?.usingBuiltInFallback ?? false } ?? false
             if suppressed {
                 NutolaConsoleLog.recording("mic default input changed — ignored (built-in fallback active)")
+                return
+            }
+            let selectedDevice = self?.lock.withLock { self?.selectedInputDeviceID != nil } ?? false
+            if selectedDevice {
+                NutolaConsoleLog.recording("mic default input changed — ignored (dictation input selected)")
                 return
             }
             NutolaConsoleLog.recording("mic default input device changed — restarting")
@@ -438,6 +514,8 @@ final class MicRecorder: @unchecked Sendable {
             usingBuiltInFallback = false
             NutolaConsoleLog.recording("mic restored default input device")
         }
+        selectedInputDeviceID = nil
+        usingBuiltInFallback = false
     }
 
     deinit {
@@ -475,6 +553,61 @@ final class MicRecorder: @unchecked Sendable {
         if let exception {
             throw MicRecorderError.tapInstallFailed(reason: "\(exception.name.rawValue): \(exception.reason ?? "(no reason)")")
         }
+    }
+
+    /// Bind dictation to the user's chosen Core Audio input without changing
+    /// macOS's system-wide default. Other recordings continue to follow that default.
+    private func bindSelectedInputDeviceLocked(on inputNode: AVAudioInputNode) -> String {
+        guard let selectedInputDeviceID else { return Self.defaultInputDeviceName ?? "unknown" }
+        do {
+            try inputNode.auAudioUnit.setDeviceID(selectedInputDeviceID)
+            return Self.deviceName(selectedInputDeviceID) ?? "selected input"
+        } catch {
+            NutolaConsoleLog.recording(
+                "could not bind selected microphone [\(Self.deviceName(selectedInputDeviceID) ?? "unknown")] — \(error.localizedDescription); using system default")
+            self.selectedInputDeviceID = nil
+            return Self.defaultInputDeviceName ?? "unknown"
+        }
+    }
+
+    private func observeConfigurationChanges(of engine: AVAudioEngine) {
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self, weak engine] _ in
+            guard let self, let engine else { return }
+            self.restartQueue.async { [weak self, weak engine] in
+                guard let self, let engine else { return }
+                self.handleConfigurationChange(for: engine)
+            }
+        }
+    }
+
+    private func handleConfigurationChange(for changedEngine: AVAudioEngine) {
+        lock.lock()
+        let isCurrentEngine = engine === changedEngine
+        let hasSelectedInput = selectedInputDeviceID != nil
+        let previousFormat = activeInputFormat
+        let isRecording = file != nil
+        lock.unlock()
+        guard isCurrentEngine, isRecording else { return }
+
+        let currentFormat = changedEngine.inputNode.outputFormat(forBus: 0)
+        if hasSelectedInput,
+           changedEngine.isRunning,
+           previousFormat == currentFormat {
+            lock.lock()
+            let shouldLog = ignoredSelectedInputConfigChangeCount == 0
+            ignoredSelectedInputConfigChangeCount += 1
+            lock.unlock()
+            if shouldLog {
+                NutolaConsoleLog.recording(
+                    "mic configuration change ignored — selected input is still running with the same format")
+            }
+            return
+        }
+        scheduleCoalescedRestart()
     }
 
     /// Coalesces a burst of restart requests into a single
@@ -521,8 +654,10 @@ final class MicRecorder: @unchecked Sendable {
         }
         // Build a fresh engine bound to the current default input.
         let fresh = AVAudioEngine()
-        let inputFormat = fresh.inputNode.outputFormat(forBus: 0)
-        let inputName = Self.defaultInputDeviceName ?? "unknown"
+        let inputNode = fresh.inputNode
+        let inputName = bindSelectedInputDeviceLocked(on: inputNode)
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        activeInputFormat = inputFormat
         NutolaConsoleLog.recording(
             "mic restart — fresh engine device=[\(inputName)] sr=\(inputFormat.sampleRate) ch=\(inputFormat.channelCount)")
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
@@ -538,18 +673,41 @@ final class MicRecorder: @unchecked Sendable {
         if let existingFile { self.file = existingFile }
         do {
             try installTapLocked(on: fresh)
-            configObserver = NotificationCenter.default.addObserver(
-                forName: .AVAudioEngineConfigurationChange,
-                object: fresh,
-                queue: nil
-            ) { [weak self] _ in
-                self?.scheduleCoalescedRestart()
-            }
+            observeConfigurationChanges(of: fresh)
             fresh.prepare()
             try fresh.start()
             NutolaConsoleLog.recording("mic restart OK device=[\(inputName)]")
         } catch {
             NutolaConsoleLog.recording("mic restart failed — \(error.localizedDescription)")
+            if !usingBuiltInFallback,
+               let selectedInputDeviceID,
+               Self.deviceTransport(selectedInputDeviceID) == kAudioDeviceTransportTypeBluetooth,
+               let builtIn = Self.builtInInputDevice() {
+                let selectedName = Self.deviceName(selectedInputDeviceID) ?? "Bluetooth input"
+                let builtInName = Self.deviceName(builtIn) ?? "built-in"
+                NutolaConsoleLog.recording(
+                    "mic restart — selected Bluetooth mic [\(selectedName)] failed; using [\(builtInName)]")
+                fresh.stop(); self.engine = nil
+                usingBuiltInFallback = true
+                self.selectedInputDeviceID = builtIn
+                let retry = AVAudioEngine()
+                let retryName = bindSelectedInputDeviceLocked(on: retry.inputNode)
+                activeInputFormat = retry.inputNode.outputFormat(forBus: 0)
+                do {
+                    try installTapLocked(on: retry)
+                    observeConfigurationChanges(of: retry)
+                    retry.prepare()
+                    try retry.start()
+                    activeInputDeviceName = retryName
+                    NutolaConsoleLog.recording("mic restarted on [\(retryName)]")
+                    return
+                } catch let fallbackError {
+                    NutolaConsoleLog.recording(
+                        "mic selected-input fallback on restart failed — \(fallbackError.localizedDescription)")
+                    self.selectedInputDeviceID = selectedInputDeviceID
+                    usingBuiltInFallback = false
+                }
+            }
             // Built-in mic fallback: switch the system default input to the
             // built-in mic and retry with another fresh engine. This recovers
             // capture when the BT headset mic is contended (Zoom/Chrome).
@@ -568,15 +726,10 @@ final class MicRecorder: @unchecked Sendable {
                 savedDefaultInputDevice = previous
                 try? Self.setDefaultInputDevice(builtIn)
                 let retry = AVAudioEngine()
+                activeInputFormat = retry.inputNode.outputFormat(forBus: 0)
                 do {
                     try installTapLocked(on: retry)
-                    configObserver = NotificationCenter.default.addObserver(
-                        forName: .AVAudioEngineConfigurationChange,
-                        object: retry,
-                        queue: nil
-                    ) { [weak self] _ in
-                        self?.scheduleCoalescedRestart()
-                    }
+                    observeConfigurationChanges(of: retry)
                     retry.prepare()
                     try retry.start()
                     activeInputDeviceName = builtInName
@@ -618,6 +771,7 @@ final class MicRecorder: @unchecked Sendable {
         }
         converter = nil
         file = nil // releases the writer, finalizing the .m4a
+        activeInputFormat = nil
         smoothedLevels = Array(repeating: 0, count: Self.barCount)
     }
 
